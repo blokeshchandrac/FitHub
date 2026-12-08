@@ -106,6 +106,7 @@ export interface SimulationEquipmentMapping {
   readonly presenceChangedAt: string | null;
   readonly clearanceStartedAt: string | null;
   readonly lastUpdatedAt: string;
+  readonly equipmentVersion: number;
 }
 
 export interface SimulationMemberResponse {
@@ -126,6 +127,7 @@ export interface SimulationEventRequest {
   readonly cardId?: string;
   readonly distanceMetres?: number;
   readonly observedAt: string;
+  readonly expectedClearanceStartedAt?: string;
   readonly simulated: true;
   readonly statusOverride: SimulationStatusOverride;
   readonly memberId?: string;
@@ -143,6 +145,8 @@ export interface SimulationEventResponse extends SimulationDecision {
   readonly partnerMemberId: string | null;
   readonly presenceDetected: boolean | null;
   readonly presenceChangedAt: string | null;
+  readonly clearanceStartedAt: string | null;
+  readonly equipmentVersion: number | null;
 }
 
 export interface SceneHit {

@@ -37,6 +37,7 @@ export class SimulationPageComponent implements AfterViewInit, OnDestroy {
   private readonly pressedKeys = new Set<string>();
   private readonly connectedEventQueues = new Map<string, Promise<void>>();
   private lastEquipmentBroadcast = '';
+  private destroyed = false;
 
   constructor() {
     effect(() => {
@@ -68,6 +69,7 @@ export class SimulationPageComponent implements AfterViewInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.clearPressedKeys);
@@ -92,8 +94,8 @@ export class SimulationPageComponent implements AfterViewInit, OnDestroy {
     this.modeChanging.set(true);
     try {
       if (this.engine.mode() === 'connected') {
-        await this.api.disconnectHub();
         this.engine.setMode('local');
+        await this.api.disconnectHub();
         this.connectedAvailable.set(false);
         this.engine.recordExternalDecision({ allowed: true, code: 'SIGNALR_DISCONNECTED', message: 'EquipmentHub subscriptions were closed cleanly.' });
         return;
@@ -377,17 +379,24 @@ export class SimulationPageComponent implements AfterViewInit, OnDestroy {
   }
 
   private queueConnectedReport(eventType: string, machine: SimulationMachine, distanceMetres: number, observedAt: string): void {
+    const request = this.request(eventType, machine, undefined, distanceMetres, observedAt);
+    const release = eventType === 'AUTOMATIC_RELEASE_COMPLETED';
+    const expectedClearance = release ? this.engine.connectedReleaseWarning(machine.id) : undefined;
+    if (release && !expectedClearance) return;
     const previous = this.connectedEventQueues.get(machine.id) ?? Promise.resolve();
     // Preserve physical observation order per machine. Concurrent exit/start/cancel requests can
     // otherwise race at the database and make a transport failure look like a Member returned.
     const queued = previous.catch(() => undefined).then(async () => {
-      if (this.engine.mode() !== 'connected') return;
+      if (!this.isConnectedSession(request.simulationSessionId)
+        || (expectedClearance && this.engine.connectedReleaseWarning(machine.id) !== expectedClearance)) return;
       try {
-        const response = await this.api.send(this.request(eventType, machine, undefined, distanceMetres, observedAt));
+        const response = await this.api.send({ ...request, expectedClearanceStartedAt: expectedClearance });
+        if (!this.isConnectedSession(request.simulationSessionId)) return;
         if (response.persistedEquipmentId) this.engine.reconcileConnectedMachine(response);
+        if (expectedClearance) this.engine.scheduleConnectedReleaseRetry(response, expectedClearance);
         this.engine.recordExternalDecision(response, machine.id);
       } catch (error) {
-        this.engine.recordExternalDecision(this.api.submissionFailure(error), machine.id);
+        if (this.isConnectedSession(request.simulationSessionId)) this.engine.recordExternalDecision(this.api.submissionFailure(error), machine.id);
       }
     });
     this.connectedEventQueues.set(machine.id, queued);
@@ -396,11 +405,17 @@ export class SimulationPageComponent implements AfterViewInit, OnDestroy {
     });
   }
 
+  private isConnectedSession(sessionId: string): boolean {
+    return !this.destroyed && this.engine.mode() === 'connected' && this.engine.sessionId() === sessionId;
+  }
+
   private async refreshConnectedEquipment(): Promise<void> {
+    const sessionId = this.engine.sessionId();
     try {
-      this.engine.reconcileConnectedEquipment(await this.api.getEquipment());
+      const equipment = await this.api.getEquipment();
+      if (this.isConnectedSession(sessionId)) this.engine.reconcileConnectedEquipment(equipment);
     } catch {
-      this.engine.recordExternalDecision({ allowed: false, code: 'STATE_RECONCILIATION_FAILED', message: 'The latest persisted equipment state could not be loaded.' });
+      if (this.isConnectedSession(sessionId)) this.engine.recordExternalDecision({ allowed: false, code: 'STATE_RECONCILIATION_FAILED', message: 'The latest persisted equipment state could not be loaded.' });
     }
   }
 

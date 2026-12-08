@@ -1,4 +1,5 @@
 using FitHub.Application.Equipment;
+using FitHub.Domain.Equipment;
 
 namespace FitHub.Api.Simulation;
 
@@ -84,7 +85,8 @@ public sealed class ConnectedEquipmentSimulationService(
                 "SESSION_FINISHED" => await FinishAsync(before, member!.MemberId, ct),
                 "SENSOR_ZONE_EXITED" or "CLEARANCE_COUNTDOWN_STARTED" => await RecordPresenceAsync(before, detected: false, request.ObservedAt, ct),
                 "SENSOR_ZONE_ENTERED" or "CLEARANCE_COUNTDOWN_CANCELLED" => await RecordPresenceAsync(before, detected: true, request.ObservedAt, ct),
-                "AUTOMATIC_RELEASE_COMPLETED" => await equipmentService.ConfirmClearanceAsync(mapping.PersistedEquipmentId, clearanceGrace, ct),
+                "AUTOMATIC_RELEASE_COMPLETED" => await equipmentService.ConfirmClearanceAsync(
+                    mapping.PersistedEquipmentId, clearanceGrace, request.ExpectedClearanceStartedAt, ct),
                 "POWER_DISCONNECTED" or "SENSOR_DISCONNECTED" or "SENSOR_FAULT" => await DisconnectAsync(mapping.PersistedEquipmentId, ct),
                 "POWER_RECONNECTED" or "SENSOR_RECONNECTED" => await ReconnectAsync(mapping.PersistedEquipmentId, ct),
                 "SAFETY_LOCKED" => await equipmentService.OverrideAsync(mapping.PersistedEquipmentId, administratorId, new("Maintenance", "Development equipment simulation safety lock"), ct),
@@ -109,6 +111,10 @@ public sealed class ConnectedEquipmentSimulationService(
         catch (UnauthorizedAccessException)
         {
             return await DeniedAsync(request, "NOT_EQUIPMENT_OWNER", "Only the assigned equipment owner may perform this action.", ct);
+        }
+        catch (EquipmentClearanceNotElapsedException exception)
+        {
+            return await DeniedAsync(request, "CLEARANCE_NOT_ELAPSED", exception.Message, ct, clearanceGrace);
         }
         catch (InvalidOperationException exception)
         {
@@ -153,7 +159,8 @@ public sealed class ConnectedEquipmentSimulationService(
         return await equipmentService.GetAsync(equipmentId, ct);
     }
 
-    private async Task<SimulationEventResponse> DeniedAsync(SimulationEventRequest request, string code, string message, CancellationToken ct)
+    private async Task<SimulationEventResponse> DeniedAsync(
+        SimulationEventRequest request, string code, string message, CancellationToken ct, TimeSpan? clearanceGrace = null)
     {
         var definition = Definitions.SingleOrDefault(item => item.SimulationEquipmentId == request.EquipmentId);
         if (definition is null) return EmptyResponse(request, false, code, message);
@@ -162,7 +169,7 @@ public sealed class ConnectedEquipmentSimulationService(
         var detail = await equipmentService.GetAsync(mapping.PersistedEquipmentId, ct);
         return detail is null
             ? EmptyResponse(request, false, code, message)
-            : await ResponseAsync(request, false, code, message, detail, definition, TimeSpan.FromSeconds(30), ct);
+            : await ResponseAsync(request, false, code, message, detail, definition, clearanceGrace ?? TimeSpan.FromSeconds(30), ct);
     }
 
     private async Task<SimulationEventResponse> ResponseAsync(
@@ -187,7 +194,7 @@ public sealed class ConnectedEquipmentSimulationService(
         return new SimulationEventResponse(allowed, code, message, request.SimulationSessionId,
             definition.SimulationEquipmentId, ToSimulationState(detail.State), names, remaining,
             timeProvider.GetUtcNow(), detail.Id, detail.OwnerUserId, detail.PartnerUserId,
-            detail.PresenceDetected, detail.PresenceChangedAt);
+            detail.PresenceDetected, detail.PresenceChangedAt, detail.ClearanceGraceStartedAt, detail.Version);
     }
 
     private SimulationEquipmentMappingResponse Map(SimulationEquipmentDefinition definition, EquipmentDetailDto detail)
@@ -196,7 +203,7 @@ public sealed class ConnectedEquipmentSimulationService(
         return new(definition.SimulationEquipmentId, definition.DeviceId, detail.Id, detail.Code,
             ToSimulationState(detail.State), detail.OwnerUserId, detail.PartnerUserId,
             detail.PresenceDetected, detail.PresenceChangedAt,
-            detail.ClearanceGraceStartedAt, updatedAt);
+            detail.ClearanceGraceStartedAt, updatedAt, detail.Version);
     }
 
     private static bool RequiresMember(string eventType) => eventType is

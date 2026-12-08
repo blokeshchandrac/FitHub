@@ -17,6 +17,15 @@ import {
   SimulationWire,
 } from './simulation.models';
 
+const MAX_CLEARANCE_CONFIRMATIONS = 3;
+
+interface ConnectedClearance {
+  readonly startedAt: string;
+  sent: number;
+  retryAtMs: number | null;
+  cancelled: boolean;
+}
+
 @Injectable()
 export class SimulationEngineService {
   readonly clearanceThresholdMetres = signal(2.2);
@@ -42,7 +51,8 @@ export class SimulationEngineService {
 
   private eventSequence = 0;
   private readonly restartTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly connectedReleasePending = new Set<string>();
+  private readonly connectedClearances = new Map<string, ConnectedClearance>();
+  private readonly equipmentVersions = new Map<string, number>();
   private readonly connectedSensorObservations = new Map<string, SimulationSensorResult>();
   private signalTimer?: ReturnType<typeof setTimeout>;
 
@@ -56,6 +66,7 @@ export class SimulationEngineService {
   }
 
   setMode(mode: SimulationMode): void {
+    if (mode === 'local') this.clearConnectedClearances();
     this.mode.set(mode);
     this.log('MODE_CHANGED', mode.toUpperCase(), 'info', `${mode === 'local' ? 'Local' : 'Connected'} Mode selected.`);
   }
@@ -238,17 +249,30 @@ export class SimulationEngineService {
 
   reconcileConnectedMachine(source: SimulationEquipmentMapping | SimulationEventResponse): void {
     const machineId = 'simulationEquipmentId' in source ? source.simulationEquipmentId : source.equipmentId;
+    const lastVersion = this.equipmentVersions.get(machineId);
+    // A delayed hub-triggered GET must not replace a newer event response or rearm its warning.
+    if (source.equipmentVersion != null) {
+      if (lastVersion !== undefined && source.equipmentVersion < lastVersion) return;
+      this.equipmentVersions.set(machineId, source.equipmentVersion);
+    }
     const ownerMemberId = source.ownerMemberId;
     const partnerMemberId = source.partnerMemberId;
     const memberIds = [ownerMemberId, partnerMemberId].filter((id): id is string => Boolean(id));
     const state = 'state' in source ? source.state : source.equipmentState;
-    const clearanceStartedAt = 'clearanceStartedAt' in source ? source.clearanceStartedAt : null;
+    const clearanceStartedAt = state === 'CLEARANCE_WARNING' ? source.clearanceStartedAt : null;
     const currentMachine = this.machine(machineId);
-    const remaining = state === 'CLEARANCE_WARNING'
-      ? 'clearanceSecondsRemaining' in source && source.clearanceSecondsRemaining !== null
+    const existing = this.connectedClearances.get(machineId);
+    const sameWarning = Boolean(clearanceStartedAt && existing?.startedAt === clearanceStartedAt);
+    if (!clearanceStartedAt) this.connectedClearances.delete(machineId);
+    else if (!sameWarning) this.connectedClearances.set(machineId, { startedAt: clearanceStartedAt, sent: 0, retryAtMs: null, cancelled: false });
+    let remaining: number | null = null;
+    if (sameWarning && currentMachine) {
+      remaining = currentMachine.clearanceRemainingSeconds;
+    } else if (clearanceStartedAt) {
+      remaining = 'clearanceSecondsRemaining' in source && source.clearanceSecondsRemaining !== null
         ? source.clearanceSecondsRemaining
-        : Math.max(0, Math.ceil(((clearanceStartedAt ? Date.parse(clearanceStartedAt) : Date.now()) + this.clearanceSeconds() * 1000 - Date.now()) / 1000))
-      : null;
+        : Math.max(0, Math.ceil((Date.parse(clearanceStartedAt) + this.clearanceSeconds() * 1000 - Date.now()) / 1000));
+    }
     const physicalObservation = memberIds.length ? this.connectedSensorObservations.get(machineId) : undefined;
     const sensorResult = !memberIds.length
       ? 'AREA_CLEAR'
@@ -271,11 +295,10 @@ export class SimulationEngineService {
       safetyLocked: state === 'TEMPORARILY_UNAVAILABLE',
       sensorResult,
       activeStateBeforeClearance: state === 'CLEARANCE_WARNING' ? memberIds.length > 1 ? 'SHARING_ALLOWED' : 'OCCUPIED' : null,
-      clearanceDeadlineMs: remaining === null ? null : performance.now() + remaining * 1000,
+      clearanceDeadlineMs: sameWarning ? current.clearanceDeadlineMs : remaining === null ? null : performance.now() + remaining * 1000,
       clearanceRemainingSeconds: remaining,
     }));
     if (!memberIds.length) this.connectedSensorObservations.delete(machineId);
-    if (state !== 'CLEARANCE_WARNING' || (remaining !== null && remaining > 0)) this.connectedReleasePending.delete(machineId);
     this.members.update(members => members.map(member => {
       if (memberIds.includes(member.id)) {
         const machine = this.machine(machineId);
@@ -301,6 +324,8 @@ export class SimulationEngineService {
     const previousPhysicalResult = this.connectedSensorObservations.get(machineId);
     const resultChanged = previousPhysicalResult !== sensorResult;
     this.connectedSensorObservations.set(machineId, sensorResult);
+    const clearance = this.connectedClearances.get(machineId);
+    if (sensorResult !== 'AREA_CLEAR') this.cancelConnectedRelease(machineId);
 
     if (resultChanged) {
       this.log(sensorResult === 'PERSON_DETECTED' ? 'SENSOR_ZONE_ENTERED' : sensorResult === 'AREA_CLEAR' ? 'SENSOR_ZONE_EXITED' : 'SENSOR_FAULT',
@@ -324,11 +349,50 @@ export class SimulationEngineService {
       return sensorResult === 'PERSON_DETECTED'
         ? { allowed: true, code: 'SENSOR_ZONE_ENTERED', message: 'An assigned Member entered the sensor zone.' }
         : { allowed: true, code: 'SENSOR_ZONE_EXITED', message: 'All assigned Members left the sensor zone.' };
-    if (machine.state === 'CLEARANCE_WARNING' && sensorResult === 'AREA_CLEAR' && remaining === 0 && !this.connectedReleasePending.has(machine.id)) {
-      this.connectedReleasePending.add(machine.id);
+    if (clearance && !clearance.cancelled && machine.state === 'CLEARANCE_WARNING' && sensorResult === 'AREA_CLEAR' && remaining === 0
+      && (clearance.sent === 0 || (clearance.retryAtMs !== null && nowMs >= clearance.retryAtMs))) {
+      clearance.sent++;
+      clearance.retryAtMs = null;
       return { allowed: true, code: 'AUTOMATIC_RELEASE_COMPLETED', message: 'The persisted clearance grace period is ready for backend confirmation.' };
     }
     return null;
+  }
+
+  connectedReleaseWarning(machineId: string): string | undefined {
+    const clearance = this.connectedClearances.get(machineId);
+    const machine = this.machine(machineId);
+    if (this.mode() === 'connected' && clearance && !clearance.cancelled && machine?.state === 'CLEARANCE_WARNING'
+      && machine.sensorResult === 'AREA_CLEAR' && this.powerConnected(machine) && this.sensorConnected(machine))
+      return clearance.startedAt;
+    return undefined;
+  }
+
+  scheduleConnectedReleaseRetry(response: SimulationEventResponse, expectedClearance: string): void {
+    const { equipmentId, clearanceStartedAt, clearanceSecondsRemaining } = response;
+    if (response.allowed || response.code !== 'CLEARANCE_NOT_ELAPSED' || response.equipmentState !== 'CLEARANCE_WARNING'
+      || response.presenceDetected !== false || clearanceStartedAt !== expectedClearance || clearanceSecondsRemaining === null
+      || this.connectedReleaseWarning(equipmentId) !== expectedClearance) return;
+    const clearance = this.connectedClearances.get(equipmentId)!;
+    if (clearance.sent === 0 || clearance.sent >= MAX_CLEARANCE_CONFIRMATIONS || clearance.retryAtMs !== null
+      || (response.equipmentVersion != null && response.equipmentVersion < (this.equipmentVersions.get(equipmentId) ?? 0))) return;
+    // Keep retries tied to this warning. The frame loop checks clearance again after the
+    // server's reported wait, with a one-second minimum even for a rounded zero.
+    const seconds = Math.max(1, clearanceSecondsRemaining);
+    clearance.retryAtMs = performance.now() + seconds * 1000;
+    this.updateMachine(equipmentId, current => ({ ...current, clearanceDeadlineMs: clearance.retryAtMs, clearanceRemainingSeconds: seconds }));
+  }
+
+  private cancelConnectedRelease(machineId: string): void {
+    const clearance = this.connectedClearances.get(machineId);
+    if (clearance) {
+      clearance.cancelled = true;
+      clearance.retryAtMs = null;
+    }
+  }
+
+  private clearConnectedClearances(): void {
+    this.connectedClearances.clear();
+    this.equipmentVersions.clear();
   }
 
   moveMember(memberId: string, x: number, z: number): SimulationPosition | null {
@@ -404,6 +468,7 @@ export class SimulationEngineService {
     if (!reconnecting) {
       const sensorFault = wire === 'ultrasonic-trigger' || wire === 'ultrasonic-echo';
       const affectsSafety = wire === 'power' || sensorFault;
+      if (affectsSafety) this.cancelConnectedRelease(machineId);
       this.updateMachine(machine.id, current => ({
         ...current,
         disconnectedWires: wires,
@@ -469,7 +534,7 @@ export class SimulationEngineService {
     this.carriedCardId.set(null);
     this.showTapTargets.set(false);
     this.sessionId.set(createSessionId());
-    this.connectedReleasePending.clear();
+    this.clearConnectedClearances();
     this.connectedSensorObservations.clear();
     this.log('SIMULATION_RESET', 'RESET', 'info', 'Members retained from the development database; session overrides, assignments, timers, and hardware faults were cleared.');
   }
@@ -482,7 +547,7 @@ export class SimulationEngineService {
   dispose(): void {
     for (const timer of this.restartTimers.values()) clearTimeout(timer);
     if (this.signalTimer) clearTimeout(this.signalTimer);
-    this.connectedReleasePending.clear();
+    this.clearConnectedClearances();
     this.connectedSensorObservations.clear();
   }
 

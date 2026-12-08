@@ -12,7 +12,8 @@ public sealed record SimulationEventRequest(
     DateTimeOffset ObservedAt,
     bool Simulated,
     SimulationStatusOverride StatusOverride = SimulationStatusOverride.Actual,
-    Guid? MemberId = null);
+    Guid? MemberId = null,
+    DateTimeOffset? ExpectedClearanceStartedAt = null);
 
 public sealed record SimulationEventResponse(
     bool Allowed,
@@ -28,7 +29,9 @@ public sealed record SimulationEventResponse(
     Guid? OwnerMemberId = null,
     Guid? PartnerMemberId = null,
     bool? PresenceDetected = null,
-    DateTimeOffset? PresenceChangedAt = null);
+    DateTimeOffset? PresenceChangedAt = null,
+    DateTimeOffset? ClearanceStartedAt = null,
+    uint? EquipmentVersion = null);
 
 public sealed record SimulationStatusResponse(
     bool Enabled,
@@ -48,7 +51,8 @@ public sealed record SimulationEquipmentMappingResponse(
     bool? PresenceDetected,
     DateTimeOffset? PresenceChangedAt,
     DateTimeOffset? ClearanceStartedAt,
-    DateTimeOffset LastUpdatedAt);
+    DateTimeOffset LastUpdatedAt,
+    uint EquipmentVersion);
 
 public sealed record SimulationMemberResponse(
     Guid MemberId,
