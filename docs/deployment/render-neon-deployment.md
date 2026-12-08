@@ -83,6 +83,10 @@ The names-only template is [`deploy/render-api.env.example`](../../deploy/render
 
 Keep `SeedData__Enabled=true` and `SeedData__Mode=Evaluation` only for this academic evaluator deployment. Seeding creates missing synthetic records and does not reset passwords, notification choices, or an existing evaluation membership on restart.
 
+If Priya's seeded evaluator membership has expired, first confirm the account in **Administration → Users**. The regular Enable action only resumes an unexpired paused membership. With approval, set `SeedData__PriyaEvaluatorAccessUntilUtc` in the Render API service to a fixed UTC deadline (format `yyyy-MM-ddTHH:mm:ssZ`, at most 90 days ahead), then start the approved revision. In Evaluation mode, startup can create one audited access period for Priya's existing seeded account, without changing her password, old membership, or any payment. Remove the setting after verification; removal does not revoke the fixed-term access. Do not use this for ordinary customer memberships.
+
+For an existing stuck evaluator checkout, identify the matching Test Mode Checkout Session using the FitHub payment ID and Stripe's payment/user metadata. Retrieve the exact session with Stripe before acting. Stop if it is paid or the match is uncertain. If it is open and unpaid, expire that session with Stripe's supported expiration action. If it is already expired and unpaid, do not expire it again. Allow the signed expiry webhook to reconcile it, or use the signed-in Member's **Check again** on the payment confirmation page after the cancellation fix is deployed. Confirm plan selection returns and no membership was activated.
+
 ## Brevo password-reset email
 
 1. Add and verify a sender in Brevo.

@@ -40,7 +40,12 @@ export class LoginPage {
       next: () => {
         const requested = this.route.snapshot.queryParamMap.get('returnUrl');
         const safeReturn = requested?.startsWith('/') && !requested.startsWith('//') ? requested : null;
-        this.router.navigateByUrl(this.accountContext.hasApplicationAccess() && safeReturn ? safeReturn : this.accountContext.destination());
+        // A checkout return may require a new sign-in, even before a Member has access.
+        // The cancellation API still verifies that the referenced payment belongs to them.
+        const resumeCancellation = safeReturn?.split(/[?#]/, 1)[0] === '/membership/checkout/cancelled'
+          && this.authentication.hasRole('Member') && this.authentication.currentUser()?.onboardingCompleted;
+        this.router.navigateByUrl(safeReturn && (this.accountContext.hasApplicationAccess() || resumeCancellation)
+          ? safeReturn : this.accountContext.destination());
       },
       error: (error: HttpErrorResponse) => this.apiError.set(error.error?.message ?? 'Sign in failed. Please try again.'),
     });

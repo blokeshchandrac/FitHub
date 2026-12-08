@@ -5,8 +5,11 @@ import { ActivatedRoute, convertToParamMap, provideRouter, Router } from '@angul
 import { MembershipConfirmationPage } from './membership-confirmation-page';
 
 describe('MembershipConfirmationPage', () => {
+  let query: Record<string, string>;
+
   beforeEach(async () => {
     vi.useFakeTimers();
+    query = { session_id: 'cs_test_paid' };
     await TestBed.configureTestingModule({
       imports: [MembershipConfirmationPage],
       providers: [
@@ -15,7 +18,7 @@ describe('MembershipConfirmationPage', () => {
         provideHttpClientTesting(),
         {
           provide: ActivatedRoute,
-          useValue: { snapshot: { queryParamMap: convertToParamMap({ session_id: 'cs_test_paid' }) } },
+          useFactory: () => ({ snapshot: { queryParamMap: convertToParamMap(query) } }),
         },
       ],
     }).compileComponents();
@@ -59,6 +62,19 @@ describe('MembershipConfirmationPage', () => {
       'We could not confirm the payment yet. Please try again shortly.',
     );
     expect(fixture.nativeElement.textContent).not.toContain('StripeException');
+  });
+
+  it('returns to plans if the expiry webhook already cleared the pending checkout', async () => {
+    query = {};
+    const navigation = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
+    TestBed.createComponent(MembershipConfirmationPage);
+    const http = TestBed.inject(HttpTestingController);
+    http.expectOne('/api/membership/checkout/reconcile')
+      .flush({ confirmed: false, changed: false, cancelled: false, message: 'No pending checkout is available.' });
+    await vi.advanceTimersByTimeAsync(0);
+    http.expectOne('/api/membership').flush({ ...pendingOverview(), effectiveState: 'None' });
+
+    expect(navigation).toHaveBeenCalledWith('/membership/choose', { replaceUrl: true });
   });
 
   function activeOverview() {

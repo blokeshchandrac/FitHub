@@ -20,7 +20,7 @@ internal sealed class StripePaymentGateway(IOptions<StripeOptions> options) : IP
         {
             Mode = "payment",
             SuccessUrl = _options.CheckoutSuccessUrl,
-            CancelUrl = _options.CheckoutCancelUrl,
+            CancelUrl = BuildCancelUrl(_options.CheckoutCancelUrl, request.PaymentId),
             ClientReferenceId = request.PaymentId.ToString(),
             CustomerEmail = request.CustomerEmail,
             Metadata = new Dictionary<string, string>
@@ -46,6 +46,16 @@ internal sealed class StripePaymentGateway(IOptions<StripeOptions> options) : IP
         }, cancellationToken: cancellationToken);
 
         return new PaymentCheckoutResult(session.Id, session.Url);
+    }
+
+    internal static string BuildCancelUrl(string configuredUrl, Guid paymentId)
+    {
+        // Stripe documents session-ID substitution for success URLs. The cancel URL
+        // instead carries our existing payment ID, which the API resolves for the signed-in Member.
+        var uri = new UriBuilder(configuredUrl);
+        var query = uri.Query.TrimStart('?');
+        uri.Query = (query.Length == 0 ? "" : query + "&") + $"payment_id={paymentId:D}";
+        return uri.Uri.AbsoluteUri;
     }
 
     public PaymentWebhookNotification ParseWebhook(string payload, string signature)

@@ -10,9 +10,18 @@ internal sealed class StripeCheckoutVerifier(IOptions<StripeOptions> options) : 
 {
     private readonly StripeOptions _options = options.Value;
 
-    public async Task<PaymentCheckoutVerification> VerifyAsync(
+    public Task<PaymentCheckoutVerification> VerifyAsync(
         string checkoutSessionId,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        ReadAsync(checkoutSessionId, expire: false, cancellationToken);
+
+    public Task<PaymentCheckoutVerification> ExpireAsync(
+        string checkoutSessionId,
+        CancellationToken cancellationToken = default) =>
+        ReadAsync(checkoutSessionId, expire: true, cancellationToken);
+
+    private async Task<PaymentCheckoutVerification> ReadAsync(
+        string checkoutSessionId, bool expire, CancellationToken cancellationToken)
     {
         if (!StripeOptions.IsTestSecretKey(_options.SecretKey))
         {
@@ -23,9 +32,10 @@ internal sealed class StripeCheckoutVerifier(IOptions<StripeOptions> options) : 
         try
         {
             var client = new StripeClient(_options.SecretKey);
-            session = await new SessionService(client).GetAsync(
-                checkoutSessionId,
-                cancellationToken: cancellationToken);
+            var service = new SessionService(client);
+            session = expire
+                ? await service.ExpireAsync(checkoutSessionId, cancellationToken: cancellationToken)
+                : await service.GetAsync(checkoutSessionId, cancellationToken: cancellationToken);
         }
         catch (StripeException exception)
         {
@@ -60,7 +70,9 @@ internal sealed class StripeCheckoutVerifier(IOptions<StripeOptions> options) : 
             session.Livemode,
             session.AmountTotal,
             session.Currency,
-            session.PaymentIntentId);
+            session.PaymentIntentId,
+            IsOpenAndUnpaid: session is { Status: "open", PaymentStatus: "unpaid" },
+            IsExpiredAndUnpaid: session is { Status: "expired", PaymentStatus: "unpaid" });
     }
 
     private static Guid? TryGetGuid(Session session, string key) =>

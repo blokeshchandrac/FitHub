@@ -15,8 +15,7 @@ export class MembershipPage {
   protected readonly busyPlan = signal<string | null>(null);
   protected readonly error = signal<string | null>(null);
   protected readonly failedPlan = signal<MembershipPlan | null>(null);
-  protected readonly isOnboarding = this.router.url.startsWith('/membership/choose') || this.router.url.startsWith('/membership/renew') || this.router.url.includes('/checkout/cancelled');
-  protected readonly checkoutCancelled = this.router.url.includes('/checkout/cancelled');
+  protected readonly isOnboarding = this.router.url.startsWith('/membership/choose') || this.router.url.startsWith('/membership/renew');
 
   constructor() {
     if (!this.context.overview()) this.context.refresh().subscribe({ error: () => undefined });

@@ -1,4 +1,5 @@
 using System.Net;
+using System.Globalization;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using FitHub.Application.Authentication;
@@ -15,6 +16,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Configuration;
 using Testcontainers.PostgreSql;
 
 namespace FitHub.IntegrationTests;
@@ -845,6 +847,57 @@ public sealed class AuthenticationApiTests : IAsyncLifetime
         var savedPreference = await db.NotificationPreferences.SingleAsync(item =>
             item.UserId == active.Id && item.Category == FitHub.Domain.Communications.NotificationType.PersonalRecord);
         Assert.False(savedPreference.Enabled);
+    }
+
+    [Fact]
+    public async Task EvaluationRecoveryGrantsOnlyPriyaOneFixedTermWithoutTouchingPaymentsOrPassword()
+    {
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var services = scope.ServiceProvider;
+        var settings = services.GetRequiredService<IConfiguration>();
+        settings["SeedData:Mode"] = "Evaluation";
+        settings["SeedData:Accounts:2:Email"] = "phase2.active-member@fithub.test";
+        settings["SeedData:Accounts:2:Role"] = AuthorizationPolicies.Member;
+        settings["SeedData:Accounts:2:FirstName"] = "Priya";
+        settings["SeedData:Accounts:2:LastName"] = "Testmember";
+        settings["SeedData:Accounts:2:MembershipState"] = "Active";
+        var seeder = services.GetRequiredService<FitHub.Infrastructure.Persistence.Seeding.DevelopmentDataSeeder>();
+        await seeder.SeedAsync();
+        var db = services.GetRequiredService<FitHubDbContext>();
+        var users = services.GetRequiredService<UserManager<ApplicationUser>>();
+        var priya = (await users.FindByEmailAsync("phase2.active-member@fithub.test"))!;
+        var other = (await users.FindByEmailAsync("active-member@fithub.demo"))!;
+        var passwordHash = priya.PasswordHash;
+        var now = DateTimeOffset.UtcNow;
+        var expired = await db.Memberships.Where(item => item.UserId == priya.Id || item.UserId == other.Id).ToListAsync();
+        Assert.Equal(2, expired.Count);
+        foreach (var membership in expired)
+        {
+            membership.Activate(now.AddMonths(-2), now.AddMonths(-1));
+            membership.MarkExpired();
+        }
+        await db.SaveChangesAsync();
+        var payments = await db.Payments.OrderBy(item => item.Id)
+            .Select(item => new { item.Id, item.MembershipId, item.Status, item.Amount, item.UpdatedAt }).ToListAsync();
+
+        await seeder.SeedAsync(); // Absent by default.
+        Assert.False(await services.GetRequiredService<FitHub.Application.Memberships.IMembershipService>().HasActiveMembershipAsync(priya.Id));
+        var cutoff = DateTimeOffset.FromUnixTimeSeconds(now.AddDays(30).ToUnixTimeSeconds());
+        settings["SeedData:PriyaEvaluatorAccessUntilUtc"] = cutoff.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
+        await seeder.SeedAsync();
+        await seeder.SeedAsync();
+
+        var grant = await db.Memberships.AsNoTracking().SingleAsync(item => item.UserId == priya.Id && item.Status == MembershipStatus.Active);
+        Assert.Equal(cutoff, grant.EndsAt);
+        Assert.True(grant.IsActiveAt(DateTimeOffset.UtcNow));
+        Assert.False(grant.IsActiveAt(cutoff));
+        Assert.Equal(2, await db.Memberships.CountAsync(item => item.UserId == priya.Id));
+        Assert.Equal(MembershipStatus.Expired, await db.Memberships.Where(item => item.UserId == other.Id).Select(item => item.Status).SingleAsync());
+        Assert.Equal(0, await db.Memberships.CountAsync(item => item.User.Email == "no-membership@fithub.demo"));
+        Assert.Equal(payments, await db.Payments.OrderBy(item => item.Id)
+            .Select(item => new { item.Id, item.MembershipId, item.Status, item.Amount, item.UpdatedAt }).ToListAsync());
+        Assert.Equal(passwordHash, await db.Users.Where(item => item.Id == priya.Id).Select(item => item.PasswordHash).SingleAsync());
+        Assert.Equal(1, await db.AuditLogs.CountAsync(item => item.EntityId == grant.Id && item.Action == "EvaluatorMembershipRestored"));
     }
 
     private HttpClient CreateClient() => _factory.CreateClient(new WebApplicationFactoryClientOptions

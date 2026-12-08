@@ -61,22 +61,26 @@ public sealed class MembershipController(
     public Task<ActionResult<PaymentReconciliationResult>> ReconcileCheckout(
         string sessionId,
         CancellationToken cancellationToken) =>
-        ReconcileCheckoutInternal(sessionId, cancellationToken);
+        ResolveCheckoutAsync(userId => paymentReconciliationService.ReconcileAsync(userId, sessionId, cancellationToken));
 
     [HttpPost("checkout/reconcile")]
     [Authorize(Policy = AuthorizationPolicies.Member)]
     public Task<ActionResult<PaymentReconciliationResult>> ReconcilePendingCheckout(
         CancellationToken cancellationToken) =>
-        ReconcileCheckoutInternal(null, cancellationToken);
+        ResolveCheckoutAsync(userId => paymentReconciliationService.ReconcileAsync(userId, null, cancellationToken));
 
-    private async Task<ActionResult<PaymentReconciliationResult>> ReconcileCheckoutInternal(
-        string? sessionId,
-        CancellationToken cancellationToken)
+    [HttpPost("checkout/{paymentId:guid}/cancel")]
+    [Authorize(Policy = AuthorizationPolicies.Member)]
+    public Task<ActionResult<PaymentReconciliationResult>> CancelCheckout(
+        Guid paymentId, CancellationToken cancellationToken) =>
+        ResolveCheckoutAsync(userId => paymentReconciliationService.CancelAsync(userId, paymentId, cancellationToken));
+
+    private async Task<ActionResult<PaymentReconciliationResult>> ResolveCheckoutAsync(
+        Func<Guid, Task<PaymentReconciliationResult>> resolvePayment)
     {
         try
         {
-            return Ok(await paymentReconciliationService.ReconcileAsync(
-                User.GetRequiredUserId(), sessionId, cancellationToken));
+            return Ok(await resolvePayment(User.GetRequiredUserId()));
         }
         catch (CommandValidationException)
         {

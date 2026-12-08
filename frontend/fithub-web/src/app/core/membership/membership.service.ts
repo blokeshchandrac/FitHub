@@ -28,6 +28,12 @@ export class MembershipService {
     return this.http.get<MembershipPlan[]>('/api/administration/membership-plans');
   }
 
+  cancelCheckout(paymentId: string): Observable<PaymentReconciliationResult> {
+    return this.http.post<PaymentReconciliationResult>(
+      `/api/membership/checkout/${encodeURIComponent(paymentId)}/cancel`, {},
+    );
+  }
+
   createPlan(command: MembershipPlanCommand): Observable<MembershipPlan> {
     return this.http.post<MembershipPlan>('/api/administration/membership-plans', command);
   }

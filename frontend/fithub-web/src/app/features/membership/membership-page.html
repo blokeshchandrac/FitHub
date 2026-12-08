@@ -8,7 +8,6 @@
     <a class="secondary-button" routerLink="/payments">Payment history</a>
   </div>
 
-  @if (checkoutCancelled) { <div class="foundation-card" role="status"><strong>Payment was cancelled. No charge was made.</strong><p>Choose a plan when you are ready.</p></div> }
   @if (error()) {
     <div class="api-error checkout-error" role="alert"><span>{{ error() }}</span><button class="secondary-button" type="button" (click)="retry()">Retry</button></div>
   }
