@@ -1,7 +1,7 @@
 import { Component, DestroyRef, inject, signal } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
-import { catchError, EMPTY, finalize, of, switchMap, take, tap, timer } from 'rxjs';
+import { catchError, EMPTY, finalize, map, of, switchMap, take, takeWhile, tap, timer } from 'rxjs';
 import { AccountContextService } from '../../core/membership/account-context.service';
 import { MembershipService } from '../../core/membership/membership.service';
 
@@ -39,22 +39,34 @@ export class MembershipConfirmationPage {
     this.checking.set(true);
     this.message.set(null);
     const confirmation = this.membershipService.reconcileCheckout(this.checkoutSessionId ?? undefined).pipe(
+      switchMap(result => result.cancelled ? this.context.refresh().pipe(map(() => result)) : of(result)),
       catchError(() => {
         this.message.set('We could not confirm the payment yet. Please try again shortly.');
         return of(null);
       }),
     );
 
+    let cancelled = false;
     confirmation.pipe(
       take(1),
       finalize(() => {
-        if (!this.destroyRef.destroyed) this.poll(attempts);
+        if (!cancelled && !this.destroyRef.destroyed) this.poll(attempts);
       }),
       takeUntilDestroyed(this.destroyRef),
-    ).subscribe();
+    ).subscribe(result => {
+      if (!result?.cancelled) return;
+      cancelled = true;
+      this.checking.set(false);
+      if (this.context.destination() === '/membership/confirming') {
+        this.message.set('This checkout was cancelled, but another payment is still pending. Check again for an update.');
+      } else {
+        void this.router.navigateByUrl(this.context.destination(), { replaceUrl: true });
+      }
+    });
   }
 
   private poll(attempts = 15): void {
+    let returnedToPlans = false;
     timer(0, 2000).pipe(
       take(attempts), switchMap(() => this.context.refresh()),
       tap(() => {
@@ -63,10 +75,16 @@ export class MembershipConfirmationPage {
           this.checking.set(false);
           this.message.set(null);
           setTimeout(() => this.router.navigateByUrl('/dashboard'), 1200);
+        } else if (!this.checkoutSessionId && !this.context.hasActiveMembership()
+          && this.context.destination() !== '/membership/confirming') {
+          // A signed expiry webhook may have cleared the pending state before reconciliation.
+          returnedToPlans = true;
+          void this.router.navigateByUrl(this.context.destination(), { replaceUrl: true });
         }
       }),
+      takeWhile(() => !returnedToPlans),
       catchError(() => { this.message.set('We could not check your membership. Please try again.'); return EMPTY; }),
       takeUntilDestroyed(this.destroyRef),
-    ).subscribe({ complete: () => { this.checking.set(false); if (!this.context.hasActiveMembership() && !this.message()) this.message.set('Payment is still being confirmed. You can check again shortly.'); } });
+    ).subscribe({ complete: () => { this.checking.set(false); if (!returnedToPlans && !this.context.hasActiveMembership() && !this.message()) this.message.set('Payment is still being confirmed. You can check again shortly.'); } });
   }
 }

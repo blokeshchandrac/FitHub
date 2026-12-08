@@ -1,3 +1,6 @@
+using System.Data;
+using System.Globalization;
+using FitHub.Domain.Auditing;
 using FitHub.Domain.Equipment;
 using FitHub.Domain.Identity;
 using FitHub.Domain.Memberships;
@@ -25,6 +28,7 @@ public sealed class DevelopmentDataSeeder(
     ILogger<DevelopmentDataSeeder> logger)
 {
     private static readonly string[] Roles = ["Member", "Trainer", "Administrator"];
+    private const string ActiveEvaluatorEmail = "phase2.active-member@fithub.test";
 
     public async Task SeedAsync(CancellationToken cancellationToken = default)
     {
@@ -34,6 +38,7 @@ public sealed class DevelopmentDataSeeder(
         await SeedUsersAsync(developmentBranchId);
         await SeedMembershipPlansAsync(cancellationToken);
         await SeedDemoMembershipsAsync(cancellationToken);
+        await RestoreExpiredEvaluatorMembershipAsync(cancellationToken);
         await SeedExercisesAsync(cancellationToken);
         await SeedEquipmentAsync(cancellationToken);
         await SeedEquipmentDevicesAndCardAsync(cancellationToken);
@@ -209,6 +214,69 @@ public sealed class DevelopmentDataSeeder(
         }
 
         await dbContext.SaveChangesAsync(cancellationToken);
+    }
+
+    private async Task RestoreExpiredEvaluatorMembershipAsync(CancellationToken cancellationToken)
+    {
+        if (configuration["SeedData:Mode"] != "Evaluation" ||
+            configuration["SeedData:PriyaEvaluatorAccessUntilUtc"] is not { Length: > 0 } configuredEnd)
+            return;
+
+        if (!DateTimeOffset.TryParseExact(configuredEnd, "yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal, out var end))
+            throw new InvalidOperationException("SeedData:PriyaEvaluatorAccessUntilUtc must use yyyy-MM-ddTHH:mm:ssZ.");
+        if (end <= DateTimeOffset.UtcNow)
+            return;
+        if (end > DateTimeOffset.UtcNow.AddDays(90))
+            throw new InvalidOperationException("Evaluator access cannot be granted for more than 90 days.");
+
+        var account = await userManager.FindByEmailAsync(ActiveEvaluatorEmail);
+        if (account is null || !await userManager.IsInRoleAsync(account, AuthorizationPolicies.Member))
+            return;
+        var userId = account.Id;
+
+        // The fixed cutoff and serializable transaction prevent a restart or overlapping
+        // deployment from extending the window or creating a second grant.
+        await dbContext.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            await using var transaction = await dbContext.Database.BeginTransactionAsync(
+                IsolationLevel.Serializable, cancellationToken);
+            var now = DateTimeOffset.UtcNow;
+            var membership = await dbContext.Memberships.AsNoTracking().Where(item => item.UserId == userId)
+                .OrderByDescending(item => item.EndsAt).FirstOrDefaultAsync(cancellationToken);
+            var seedReference = $"demo-seed-{userId:N}";
+            var seeded = await dbContext.Payments.AsNoTracking().AnyAsync(item =>
+                item.UserId == userId && item.IsSeededDemo && item.ProviderReference == seedReference,
+                cancellationToken);
+            if (membership is null || membership.EndsAt > now ||
+                membership.Status is not (MembershipStatus.Active or MembershipStatus.Expired) ||
+                !seeded || end <= now)
+                return;
+
+            var grant = new Membership(userId, membership.MembershipPlanId, now, end);
+            grant.Activate(now, end);
+            var audit = new AuditLog
+            {
+                UserId = userId,
+                Action = "EvaluatorMembershipRestored",
+                EntityType = nameof(Membership),
+                EntityId = grant.Id,
+                Details = "Time-limited synthetic evaluator access; no payment was created.",
+                OccurredAt = now
+            };
+            dbContext.AddRange(grant, audit);
+            try
+            {
+                await dbContext.SaveChangesAsync(cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+            }
+            finally
+            {
+                // Discard only the attempted grant and audit before an execution-strategy retry.
+                dbContext.Entry(grant).State = EntityState.Detached;
+                dbContext.Entry(audit).State = EntityState.Detached;
+            }
+        });
     }
 
     private async Task SeedExercisesAsync(CancellationToken cancellationToken)

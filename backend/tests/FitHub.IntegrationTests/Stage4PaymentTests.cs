@@ -1,4 +1,5 @@
 using System.Net;
+using FitHub.Application.Memberships;
 using FitHub.Application.Payments;
 using FitHub.Domain.Identity;
 using FitHub.Domain.Memberships;
@@ -179,6 +180,92 @@ public sealed class Stage4PaymentTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ReconciliationOfExpiredUnpaidCheckoutReturnsMemberToPlanSelection()
+    {
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var (payment, service, memberships, db) = await SeedCancellationScenarioAsync(scope.ServiceProvider);
+        _checkoutVerifier.Verification = _checkoutVerifier.Verification! with { IsExpiredAndUnpaid = true };
+        Assert.Equal(EffectiveMembershipState.PendingPayment, (await memberships.GetOverviewAsync(payment.UserId)).EffectiveState);
+
+        var result = await service.ReconcileAsync(payment.UserId, payment.ProviderReference);
+
+        Assert.False(result.Confirmed);
+        Assert.True(result.Changed);
+        Assert.True(result.Cancelled);
+        Assert.Equal(PaymentStatus.Cancelled, (await db.Payments.AsNoTracking().SingleAsync()).Status);
+        var overview = await memberships.GetOverviewAsync(payment.UserId);
+        Assert.Equal(EffectiveMembershipState.None, overview.EffectiveState);
+        Assert.False(await memberships.HasActiveMembershipAsync(payment.UserId));
+    }
+
+    [Fact]
+    public async Task CancellationExpiresOnlyTheOwnedCheckoutAndIsSafeToRepeat()
+    {
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var (payment, service, memberships, db) = await SeedCancellationScenarioAsync(scope.ServiceProvider);
+        var other = new Payment { UserId = payment.UserId, MembershipPlanId = payment.MembershipPlanId,
+            Amount = 29.90m, ProviderReference = "cs_test_other_session" };
+        db.Payments.Add(other);
+        await db.SaveChangesAsync();
+        _checkoutVerifier.Verification = _checkoutVerifier.Verification! with { IsOpenAndUnpaid = true };
+        _checkoutVerifier.Expire = () => _checkoutVerifier.Verification! with { IsOpenAndUnpaid = false, IsExpiredAndUnpaid = true };
+        await Assert.ThrowsAsync<FitHub.Application.Common.CommandValidationException>(() => service.CancelAsync(Guid.NewGuid(), payment.Id));
+        Assert.Equal(0, _checkoutVerifier.VerifyCalls);
+
+        var result = await service.CancelAsync(payment.UserId, payment.Id);
+        var again = await service.CancelAsync(payment.UserId, payment.Id);
+
+        Assert.True(result.Cancelled && result.Changed && !result.Confirmed);
+        Assert.True(again.Cancelled && !again.Changed && !again.Confirmed);
+        Assert.Equal(1, _checkoutVerifier.ExpireCalls);
+        Assert.Equal(1, _checkoutVerifier.VerifyCalls);
+        Assert.Equal(PaymentStatus.Pending, await db.Payments.Where(item => item.Id == other.Id).Select(item => item.Status).SingleAsync());
+        Assert.False(await memberships.HasActiveMembershipAsync(payment.UserId));
+        var cancelled = await db.Payments.AsNoTracking().SingleAsync(item => item.Id == payment.Id);
+        Assert.Equal(PaymentStatus.Cancelled, cancelled.Status);
+        Assert.Null(cancelled.PaidAt);
+    }
+
+    [Fact]
+    public async Task CheckoutCompletedDuringCancellationIsConfirmedAndNotOverwritten()
+    {
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var (payment, service, memberships, db) = await SeedCancellationScenarioAsync(scope.ServiceProvider);
+        _checkoutVerifier.Verification = _checkoutVerifier.Verification! with { IsOpenAndUnpaid = true };
+        _checkoutVerifier.Expire = () =>
+        {
+            _checkoutVerifier.Verification = _checkoutVerifier.Verification! with
+                { IsOpenAndUnpaid = false, IsPaid = true, IsComplete = true, StripePaymentIntentId = "pi_test_race" };
+            throw new PaymentCheckoutVerificationException("Checkout is no longer open.");
+        };
+
+        var result = await service.CancelAsync(payment.UserId, payment.Id);
+        var repeat = await service.CancelAsync(payment.UserId, payment.Id);
+
+        Assert.True(result.Confirmed && result.Changed && !result.Cancelled);
+        Assert.True(repeat.Confirmed && !repeat.Changed);
+        Assert.Equal(2, _checkoutVerifier.VerifyCalls);
+        Assert.Equal(1, _checkoutVerifier.ExpireCalls);
+        Assert.Equal(PaymentStatus.Succeeded, (await db.Payments.AsNoTracking().SingleAsync()).Status);
+        Assert.True(await memberships.HasActiveMembershipAsync(payment.UserId));
+    }
+
+    [Fact]
+    public async Task CancellationLeavesPaymentPendingWhenStripeOutcomeCannotBeVerified()
+    {
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var (payment, service, memberships, db) = await SeedCancellationScenarioAsync(scope.ServiceProvider);
+        _checkoutVerifier.Verification = _checkoutVerifier.Verification! with { IsOpenAndUnpaid = true };
+        _checkoutVerifier.Expire = () => throw new PaymentCheckoutVerificationException("Stripe unavailable.");
+
+        var result = await service.CancelAsync(payment.UserId, payment.Id);
+
+        Assert.False(result.Confirmed || result.Cancelled || result.Changed);
+        Assert.Equal(PaymentStatus.Pending, await db.Payments.Select(item => item.Status).SingleAsync());
+        Assert.Equal(EffectiveMembershipState.PendingPayment, (await memberships.GetOverviewAsync(payment.UserId)).EffectiveState);
+    }
+
+    [Fact]
     public async Task CheckoutReconciliationRequiresAuthentication()
     {
         using var client = _factory.CreateClient();
@@ -188,6 +275,8 @@ public sealed class Stage4PaymentTests : IAsyncLifetime
             new StringContent(string.Empty));
 
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        using var cancel = await client.PostAsync($"/api/membership/checkout/{Guid.NewGuid()}/cancel", null);
+        Assert.Equal(HttpStatusCode.Unauthorized, cancel.StatusCode);
     }
 
     [Theory]
@@ -311,6 +400,27 @@ public sealed class Stage4PaymentTests : IAsyncLifetime
         Assert.DoesNotContain("untrusted payload", body, StringComparison.Ordinal);
     }
 
+    private async Task<(Payment Payment, IPaymentReconciliationService Reconciliation, IMembershipService Memberships, FitHubDbContext Db)>
+        SeedCancellationScenarioAsync(IServiceProvider services)
+    {
+        var db = services.GetRequiredService<FitHubDbContext>();
+        var user = new ApplicationUser { Id = Guid.NewGuid(), UserName = "cancel@fithub.test", Email = "cancel@fithub.test", FirstName = "Cancel", LastName = "Test" };
+        var plan = new MembershipPlan();
+        plan.Update("Cancellation monthly", "Cancellation test", 29.90m, 1);
+        var now = DateTimeOffset.UtcNow;
+        var membership = new Membership(user.Id, plan.Id, now, now.AddMonths(1));
+        var payment = new Payment
+        {
+            UserId = user.Id, Membership = membership, MembershipPlan = plan, PurchaseKind = MembershipPurchaseKind.Purchase,
+            Amount = plan.Price, Currency = "EUR", ProviderReference = "cs_test_cancel_exact"
+        };
+        db.AddRange(user, plan, membership, payment);
+        await db.SaveChangesAsync();
+        _checkoutVerifier.Verification = new(payment.ProviderReference, payment.Id, user.Id, plan.Id,
+            MembershipPurchaseKind.Purchase, false, false, false, 2990, "eur");
+        return (payment, services.GetRequiredService<IPaymentReconciliationService>(), services.GetRequiredService<IMembershipService>(), db);
+    }
+
     private sealed class FakePaymentGateway : IPaymentGateway
     {
         public const string SessionId = "cs_test_stage4";
@@ -332,11 +442,23 @@ public sealed class Stage4PaymentTests : IAsyncLifetime
     private sealed class FakePaymentCheckoutVerifier : IPaymentCheckoutVerifier
     {
         public PaymentCheckoutVerification? Verification { get; set; }
+        public Func<PaymentCheckoutVerification>? Expire { get; set; }
+        public int VerifyCalls { get; private set; }
+        public int ExpireCalls { get; private set; }
 
         public Task<PaymentCheckoutVerification> VerifyAsync(
             string checkoutSessionId,
-            CancellationToken cancellationToken = default) =>
-            Task.FromResult(Verification ?? throw new InvalidOperationException(
+            CancellationToken cancellationToken = default)
+        {
+            VerifyCalls++;
+            return Task.FromResult(Verification ?? throw new InvalidOperationException(
                 "Test checkout verification is not configured."));
+        }
+
+        public Task<PaymentCheckoutVerification> ExpireAsync(string checkoutSessionId, CancellationToken cancellationToken = default)
+        {
+            ExpireCalls++;
+            return Task.FromResult(Expire?.Invoke() ?? throw new InvalidOperationException("Unexpected checkout expiry."));
+        }
     }
 }

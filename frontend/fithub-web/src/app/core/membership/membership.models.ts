@@ -42,6 +42,7 @@ export interface PaymentReconciliationResult {
   confirmed: boolean;
   changed: boolean;
   message: string;
+  cancelled: boolean;
 }
 
 export interface MembershipPlanCommand {

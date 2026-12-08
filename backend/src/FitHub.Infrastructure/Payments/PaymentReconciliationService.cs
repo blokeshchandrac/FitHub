@@ -34,15 +34,72 @@ internal sealed class PaymentReconciliationService(
             return new PaymentReconciliationResult(false, false, "No pending checkout is available.");
         }
 
-        var paymentExists = await dbContext.Payments.AsNoTracking().AnyAsync(
+        var payment = await dbContext.Payments.AsNoTracking().SingleOrDefaultAsync(
             payment => payment.UserId == userId && payment.ProviderReference == resolvedSessionId,
             cancellationToken);
-        if (!paymentExists)
+        if (payment is null)
         {
             throw Validation("sessionId", "The checkout session is not available for this account.");
         }
 
-        var verification = await checkoutVerifier.VerifyAsync(resolvedSessionId, cancellationToken);
+        return await ReconcilePaymentAsync(payment, resolvedSessionId, expireOpenCheckout: false, cancellationToken);
+    }
+
+    public async Task<PaymentReconciliationResult> CancelAsync(
+        Guid userId, Guid paymentId, CancellationToken cancellationToken = default)
+    {
+        var payment = await dbContext.Payments.AsNoTracking().SingleOrDefaultAsync(
+            item => item.Id == paymentId && item.UserId == userId && item.ProviderReference != null,
+            cancellationToken);
+        if (payment?.ProviderReference is not { } sessionId)
+            throw Validation("paymentId", "The checkout is not available for this account.");
+
+        ValidateSessionId(sessionId);
+        return await ReconcilePaymentAsync(payment, sessionId, expireOpenCheckout: true, cancellationToken);
+    }
+
+    private async Task<PaymentReconciliationResult> ReconcilePaymentAsync(
+        Payment payment, string sessionId, bool expireOpenCheckout, CancellationToken cancellationToken)
+    {
+        if (payment.Status != PaymentStatus.Pending)
+            return CurrentResult(payment.Status);
+
+        var verification = await checkoutVerifier.VerifyAsync(sessionId, cancellationToken);
+        if (expireOpenCheckout && verification.IsOpenAndUnpaid)
+        {
+            ValidateCheckoutMatch(payment, verification);
+            try
+            {
+                verification = await checkoutVerifier.ExpireAsync(sessionId, cancellationToken);
+            }
+            catch (PaymentCheckoutVerificationException)
+            {
+                // Checkout can complete (or be expired elsewhere) between retrieval and expiry.
+                // Only a successful re-read can establish what Stripe actually did.
+                verification = await checkoutVerifier.VerifyAsync(sessionId, cancellationToken);
+            }
+        }
+
+        if (verification is { IsExpiredAndUnpaid: true, IsPaid: false, IsComplete: false })
+        {
+            ValidateCheckoutMatch(payment, verification);
+            // Atomically change only Pending: repeated returns and a concurrent webhook
+            // cannot overwrite a final payment state.
+            var changed = await dbContext.Payments
+                .Where(item => item.Id == payment.Id && item.UserId == payment.UserId &&
+                    item.ProviderReference == sessionId && item.Status == PaymentStatus.Pending)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(item => item.Status, PaymentStatus.Cancelled)
+                    .SetProperty(item => item.FailureReason, "Stripe Checkout expired before payment was completed.")
+                    .SetProperty(item => item.UpdatedAt, timeProvider.GetUtcNow()), cancellationToken);
+            if (changed != 0)
+                return new PaymentReconciliationResult(false, true, "Unpaid checkout was cancelled.", Cancelled: true);
+
+            var status = await dbContext.Payments.Where(item => item.Id == payment.Id)
+                .Select(item => item.Status).SingleAsync(cancellationToken);
+            return CurrentResult(status);
+        }
+
         if (!verification.IsPaid || !verification.IsComplete)
         {
             return new PaymentReconciliationResult(false, false, "Stripe has not confirmed the payment.");
@@ -56,28 +113,35 @@ internal sealed class PaymentReconciliationService(
             // ambiguously committed payment cannot activate membership twice.
             dbContext.ChangeTracker.Clear();
             await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
-            var payment = await dbContext.Payments
+            var current = await dbContext.Payments
                 .Include(item => item.Membership)
                 .Include(item => item.MembershipPlan)
                 .SingleAsync(
-                    item => item.UserId == userId && item.ProviderReference == resolvedSessionId,
+                    item => item.Id == payment.Id && item.UserId == payment.UserId && item.ProviderReference == sessionId,
                     cancellationToken);
 
-            if (payment.Status == PaymentStatus.Succeeded)
+            if (current.Status != PaymentStatus.Pending)
             {
                 await transaction.CommitAsync(cancellationToken);
-                return new PaymentReconciliationResult(true, false, "Payment was already confirmed.");
+                return CurrentResult(current.Status);
             }
 
-            ValidateSuccessfulCheckout(payment, verification);
+            ValidateCheckoutMatch(current, verification);
             var now = timeProvider.GetUtcNow();
-            payment.MarkSucceeded(now, verification.StripePaymentIntentId);
-            PaymentMembershipActivator.Apply(payment, now);
+            current.MarkSucceeded(now, verification.StripePaymentIntentId);
+            PaymentMembershipActivator.Apply(current, now);
             await dbContext.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return new PaymentReconciliationResult(true, true, "Payment confirmed.");
         });
     }
+
+    private static PaymentReconciliationResult CurrentResult(PaymentStatus status) => status switch
+    {
+        PaymentStatus.Succeeded => new(true, false, "Payment was already confirmed."),
+        PaymentStatus.Cancelled => new(false, false, "Unpaid checkout was cancelled.", Cancelled: true),
+        _ => new(false, false, "Stripe has not confirmed the payment.")
+    };
 
     private static void ValidateSessionId(string checkoutSessionId)
     {
@@ -89,7 +153,7 @@ internal sealed class PaymentReconciliationService(
         }
     }
 
-    private static void ValidateSuccessfulCheckout(
+    private static void ValidateCheckoutMatch(
         Payment payment,
         PaymentCheckoutVerification verification)
     {

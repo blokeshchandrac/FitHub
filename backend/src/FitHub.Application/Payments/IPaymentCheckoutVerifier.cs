@@ -7,6 +7,10 @@ public interface IPaymentCheckoutVerifier
     Task<PaymentCheckoutVerification> VerifyAsync(
         string checkoutSessionId,
         CancellationToken cancellationToken = default);
+
+    Task<PaymentCheckoutVerification> ExpireAsync(
+        string checkoutSessionId,
+        CancellationToken cancellationToken = default);
 }
 
 public sealed record PaymentCheckoutVerification(
@@ -20,7 +24,9 @@ public sealed record PaymentCheckoutVerification(
     bool IsLiveMode,
     long? AmountTotalMinor,
     string? Currency,
-    string? StripePaymentIntentId = null);
+    string? StripePaymentIntentId = null,
+    bool IsOpenAndUnpaid = false,
+    bool IsExpiredAndUnpaid = false);
 
 public sealed class PaymentCheckoutVerificationException : Exception
 {
