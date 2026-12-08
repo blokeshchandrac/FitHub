@@ -87,8 +87,13 @@ public sealed class EquipmentService(FitHubDbContext dbContext, IEquipmentRealti
         return Map(equipment);
     }
 
-    public Task<EquipmentDetailDto?> ConfirmClearanceAsync(Guid equipmentId, TimeSpan gracePeriod, CancellationToken cancellationToken = default) =>
-        ChangeAsync(equipmentId, x => x.ConfirmClearance(Now(), gracePeriod), cancellationToken);
+    public Task<EquipmentDetailDto?> ConfirmClearanceAsync(Guid equipmentId, TimeSpan gracePeriod, DateTimeOffset? expectedClearanceStartedAt, CancellationToken cancellationToken = default) =>
+        ChangeAsync(equipmentId, equipment =>
+        {
+            if (expectedClearanceStartedAt.HasValue && equipment.ClearanceGraceStartedAt != expectedClearanceStartedAt)
+                throw new InvalidOperationException("This clearance warning is no longer current.");
+            equipment.ConfirmClearance(Now(), gracePeriod);
+        }, cancellationToken);
 
     public async Task HeartbeatAsync(Guid equipmentId, CancellationToken cancellationToken = default)
     {

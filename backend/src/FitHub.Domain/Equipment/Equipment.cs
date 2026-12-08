@@ -145,10 +145,12 @@ public sealed class Equipment : Entity
 
     public EquipmentStatusEvent ConfirmClearance(DateTimeOffset occurredAt, TimeSpan gracePeriod, Guid? changedByUserId = null)
     {
-        if (PresenceDetected != false || ClearanceGraceStartedAt is null || occurredAt - ClearanceGraceStartedAt < gracePeriod)
+        if (PresenceDetected != false || ClearanceGraceStartedAt is null)
             throw new InvalidOperationException("Clearance has not remained confirmed for the required grace period.");
         if (CurrentState != EquipmentState.ClearanceWarning)
             throw new InvalidOperationException("Clearance confirmation applies only to equipment in Clearance Warning.");
+        if (occurredAt - ClearanceGraceStartedAt.Value < gracePeriod)
+            throw new EquipmentClearanceNotElapsedException();
 
         OwnerUserId = null;
         PartnerUserId = null;

@@ -79,7 +79,7 @@ public sealed class SimulationApiFixture : IAsyncLifetime
         ExistingMember = Assert.Single((await client.GetFromJsonAsync<SimulationMemberResponse[]>("/api/simulation/members"))!);
     }
 
-    public WebApplicationFactory<Program> CreateFactory(bool enabled, int clearanceSeconds) =>
+    public WebApplicationFactory<Program> CreateFactory(bool enabled, int clearanceSeconds, TimeProvider? clock = null) =>
         new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
             builder.UseEnvironment("Testing");
@@ -90,6 +90,11 @@ public sealed class SimulationApiFixture : IAsyncLifetime
             builder.UseSetting("SeedData:Enabled", "false");
             builder.ConfigureServices(services =>
             {
+                if (clock is not null)
+                {
+                    services.RemoveAll<TimeProvider>();
+                    services.AddSingleton(clock);
+                }
                 services.RemoveAll<IEquipmentRealtimeNotifier>();
                 services.AddSingleton<IEquipmentRealtimeNotifier>(Notifier);
                 services.RemoveAll<IParkingRealtimeNotifier>();
@@ -199,6 +204,10 @@ public sealed class SimulationApiTests(SimulationApiFixture fixture) : IClassFix
         var second = await AddActiveMember("clearance-partner@tests.invalid", "Clearance Partner");
         using var client = await fixture.CreateAdministratorClientAsync();
         const string session = "SIM-TIMER-SESSION";
+        await using var baselineScope = fixture.Factory.Services.CreateAsyncScope();
+        var existingEvents = await baselineScope.ServiceProvider.GetRequiredService<FitHubDbContext>().Equipment
+            .Where(item => item.Code == "TREAD-001").SelectMany(item => item.StatusHistory)
+            .Select(item => item.Id).ToHashSetAsync();
         foreach (var member in new[] { fixture.ExistingMember, second })
             Assert.True((await Send(client, "ENTRANCE_SCAN", "ENTRANCE-01", "SIM-ENTRY-01", member, session)).Allowed);
         await Send(client, "NFC_TAPPED", "EQ-TREADMILL-01", "SIM-ESP32-01", fixture.ExistingMember, session);
@@ -239,12 +248,67 @@ public sealed class SimulationApiTests(SimulationApiFixture fixture) : IClassFix
         Assert.Equal(EquipmentState.Available, persisted.CurrentState);
         Assert.Null(persisted.OwnerUserId);
         Assert.Null(persisted.PartnerUserId);
-        Assert.Equal(2, persisted.StatusHistory.Count(item => item.EventType == EquipmentEventType.ClearanceWarningStarted));
-        Assert.Single(persisted.StatusHistory, item => item.EventType == EquipmentEventType.ClearanceWarningCancelled);
-        Assert.Single(persisted.StatusHistory, item => item.EventType == EquipmentEventType.ClearanceConfirmed);
+        var newEvents = persisted.StatusHistory.Where(item => !existingEvents.Contains(item.Id)).ToList();
+        Assert.Equal(2, newEvents.Count(item => item.EventType == EquipmentEventType.ClearanceWarningStarted));
+        Assert.Single(newEvents, item => item.EventType == EquipmentEventType.ClearanceWarningCancelled);
+        Assert.Single(newEvents, item => item.EventType == EquipmentEventType.ClearanceConfirmed);
         Assert.Contains(fixture.Notifier.Changes, change => change.EquipmentId == persisted.Id && change.State == "ClearanceWarning");
         Assert.Contains(fixture.Notifier.Changes, change => change.EquipmentId == persisted.Id && change.State == "SharingAllowed");
         Assert.Contains(fixture.Notifier.Changes, change => change.EquipmentId == persisted.Id && change.State == "Available");
+    }
+
+    [Fact]
+    public async Task ConnectedClearanceReportsEarlyConfirmationAndRejectsConfirmationForReplacedWarning()
+    {
+        await fixture.ResetEquipmentAsync();
+        var clock = new ClearanceTestClock(DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
+        await using var factory = fixture.CreateFactory(enabled: true, clearanceSeconds: 30, clock: clock);
+        using var client = await AdministratorClient(factory);
+        const string session = "SIM-BOUNDED-RELEASE";
+        const string machine = "EQ-TREADMILL-01", device = "SIM-ESP32-01";
+        Assert.True((await Send(client, "ENTRANCE_SCAN", "ENTRANCE-01", "SIM-ENTRY-01", fixture.ExistingMember, session)).Allowed);
+        Assert.Equal("OCCUPIED", (await Send(client, "NFC_TAPPED", machine, device, fixture.ExistingMember, session)).EquipmentState);
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await Send(client, "SENSOR_ZONE_ENTERED", machine, device, null, session, observedAt: clock.GetUtcNow());
+        clock.Advance(TimeSpan.FromSeconds(1));
+        var start = clock.GetUtcNow();
+        var warning = await Send(client, "SENSOR_ZONE_EXITED", machine, device, null, session, observedAt: start);
+        Assert.Equal(start, warning.ClearanceStartedAt);
+        Assert.Equal(30, warning.ClearanceSecondsRemaining);
+
+        clock.Advance(TimeSpan.FromMilliseconds(29_999));
+        var early = await Send(client, "AUTOMATIC_RELEASE_COMPLETED", machine, device, null, session, expectedClearanceStartedAt: start);
+        Assert.False(early.Allowed);
+        Assert.Equal("CLEARANCE_NOT_ELAPSED", early.Code);
+        Assert.Equal("CLEARANCE_WARNING", early.EquipmentState);
+        Assert.Equal(1, early.ClearanceSecondsRemaining);
+        Assert.Equal(start, early.ClearanceStartedAt);
+        Assert.Equal(warning.EquipmentVersion, early.EquipmentVersion);
+        Assert.Equal(fixture.ExistingMember.MemberId, early.OwnerMemberId);
+
+        var returned = await Send(client, "SENSOR_ZONE_ENTERED", machine, device, null, session, observedAt: clock.GetUtcNow());
+        Assert.Equal("CLEARANCE_COUNTDOWN_CANCELLED", returned.Code);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        var newStart = clock.GetUtcNow();
+        await Send(client, "SENSOR_ZONE_EXITED", machine, device, null, session, observedAt: newStart);
+        clock.Advance(TimeSpan.FromSeconds(30));
+        var stale = await Send(client, "AUTOMATIC_RELEASE_COMPLETED", machine, device, null, session, expectedClearanceStartedAt: start);
+        Assert.False(stale.Allowed);
+        Assert.Equal("INVALID_TRANSITION", stale.Code);
+        Assert.Equal(newStart, stale.ClearanceStartedAt);
+
+        var released = await Send(client, "AUTOMATIC_RELEASE_COMPLETED", machine, device, null, session, expectedClearanceStartedAt: newStart);
+        Assert.True(released.Allowed);
+        Assert.Equal("AVAILABLE", released.EquipmentState);
+        Assert.Null(released.OwnerMemberId);
+        Assert.Null(released.PartnerMemberId);
+        Assert.Null(released.ClearanceStartedAt);
+        var repeated = await Send(client, "AUTOMATIC_RELEASE_COMPLETED", machine, device, null, session, expectedClearanceStartedAt: newStart);
+        Assert.False(repeated.Allowed);
+        Assert.Equal("AVAILABLE", repeated.EquipmentState);
+        Assert.Equal(released.EquipmentVersion, repeated.EquipmentVersion);
+        Assert.Single(fixture.Notifier.Changes, change => change.State == "Available");
     }
 
     [Fact]
@@ -325,16 +389,23 @@ public sealed class SimulationApiTests(SimulationApiFixture fixture) : IClassFix
         SimulationMemberResponse? member,
         string sessionId,
         SimulationStatusOverride statusOverride = SimulationStatusOverride.Actual,
-        DateTimeOffset? observedAt = null)
+        DateTimeOffset? observedAt = null,
+        DateTimeOffset? expectedClearanceStartedAt = null)
     {
         var request = new SimulationEventRequest(sessionId, deviceId, equipmentId, eventType, member?.CardId,
-            null, observedAt ?? DateTimeOffset.UtcNow, true, statusOverride, member?.MemberId);
+            null, observedAt ?? DateTimeOffset.UtcNow, true, statusOverride, member?.MemberId, expectedClearanceStartedAt);
         var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
         options.Converters.Add(new JsonStringEnumConverter());
         var response = await client.PostAsJsonAsync("/api/simulation/events", request, options);
         var body = await response.Content.ReadAsStringAsync();
         Assert.True(response.IsSuccessStatusCode, $"Expected success but received {(int)response.StatusCode}: {body}");
         return (await response.Content.ReadFromJsonAsync<SimulationEventResponse>())!;
+    }
+
+    private sealed class ClearanceTestClock(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now;
+        public void Advance(TimeSpan elapsed) => now += elapsed;
     }
 }
 

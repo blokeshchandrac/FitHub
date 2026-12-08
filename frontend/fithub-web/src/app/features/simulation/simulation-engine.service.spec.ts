@@ -218,5 +218,7 @@ function connectedResponse(
     partnerMemberId,
     presenceDetected,
     presenceChangedAt: new Date().toISOString(),
+    clearanceStartedAt: equipmentState === 'CLEARANCE_WARNING' ? '2026-12-08T07:00:00Z' : null,
+    equipmentVersion: null,
   };
 }
